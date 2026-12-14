@@ -17,7 +17,14 @@ MODEL_LIST = [
     "copod",
     "cblof",
     "hbos",
-    "dcvae"
+    "dcvae",
+    "gmm",
+    "kde",
+    # "telemanom" and "rockad" were already dispatchable via YAML config
+    # (defaults bypass argparse choices) but rejected via --model; listing
+    # them here makes the CLI consistent with create_classifier.
+    "telemanom",
+    "rockad",
 ]
 DPMM_MODEL_TYPE = ["full", "diagonal", "single", "unit"]
 DPMM_MODE = ["likelihood_threshold", "cluster_labels"]
@@ -39,6 +46,7 @@ def parse_exp_args(str_args=None):
         "window_size": 50,
         "step_size": 50,
         "seed": 42,
+        "save_scores": False,
     }
 
     if args.config:

@@ -52,7 +52,11 @@ class RocketFeatureExtractor(FeatureExtractor):
             X_transformed = self.rocket.transform(X_prep)
             
             columns = [f"rocket_{i}" for i in range(X_transformed.shape[1])]
-            df = pd.DataFrame(X_transformed, columns=columns)
+            # LOCAL FIX (11 dic 2026, solo copia workspace, NON pushato):
+            # sktime>=0.39 Rocket.transform restituisce un DataFrame; costruire
+            # pd.DataFrame(DataFrame, columns=[...nomi diversi...]) riallinea
+            # per etichetta di colonna e produce solo NaN. np.asarray usa i valori.
+            df = pd.DataFrame(np.asarray(X_transformed), columns=columns)
             
             if save_dir:
                 import os

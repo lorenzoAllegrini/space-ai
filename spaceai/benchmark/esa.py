@@ -33,6 +33,7 @@ class ESABenchmark(Benchmark):
         mission: Optional[ESAMission] = None,
         data_root: str = "datasets",
         save_metadata: bool = True,
+        save_scores: bool = False,
         **kwargs
     ):
         """Initializes a new benchmark run.
@@ -42,7 +43,8 @@ class ESABenchmark(Benchmark):
             exp_dir (str): The directory where the results of this run are stored.
             mission (Optional[ESAMission]): the ESA mission to use.
         """
-        super().__init__(run_id, exp_dir, data_root, save_metadata)
+        super().__init__(run_id, exp_dir, data_root, save_metadata,
+                         save_scores=save_scores)
         self.mission = mission
         self.date_overrides = kwargs
 

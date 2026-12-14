@@ -30,6 +30,10 @@ from spaceai.models.classifiers.dpmm_detector import (
     DPMM,
     get_dpmm_argparser,
 )
+from sklearn.mixture import GaussianMixture
+from spaceai.models.classifiers.online_gmm import OnlineSphericalGMM
+from sklearn.neighbors import KernelDensity
+from .args import MODEL_LIST
 import os
 import torch.nn as nn
 
@@ -86,7 +90,7 @@ def get_xgboost_classifier(base_params=None):
     return SklearnClassifier(pipeline, supervised=True), True
 
 
-def get_dpmm_classifier(model_type, mode, other_dpmm_args, base_params=None):
+def get_dpmm_classifier(model_type, mode, other_dpmm_args, base_params=None, scaler_mode=None):
     """Get DPMM classifier."""
     model_type = model_type if model_type is not None else "full"
     mode = mode if mode is not None else "likelihood_threshold"
@@ -98,7 +102,10 @@ def get_dpmm_classifier(model_type, mode, other_dpmm_args, base_params=None):
     base_params = base_params.copy() if base_params else {}
     dynamic_scaling = base_params.pop("dynamic_scaling", False)
     scaler_window = base_params.pop("scaler_window", 10)
+    # scaler_mode="none": caller owns scaling (e.g. incremental mean/std
+    # in run_daily_lifelong.py); pipeline scaler is a passthrough.
     scaler = (
+        "passthrough" if scaler_mode == "none" else
         RollingRobustScalerWithPrior(window=scaler_window)
         if dynamic_scaling
         else RobustScaler(with_centering=False)
@@ -116,6 +123,145 @@ def get_dpmm_classifier(model_type, mode, other_dpmm_args, base_params=None):
         ]
     )
     supervised = base_params.pop("supervised", mode != "likelihood_threshold")
+    return SklearnClassifier(pipeline, supervised=supervised), supervised
+
+
+class _CappedGaussianMixture(GaussianMixture):
+    """GaussianMixture with n_components capped at the number of fit samples.
+
+    Guard only (local change, 12 Dec 2026): sklearn refuses to fit when
+    n_samples < n_components, which happens on very short NASA channels
+    (e.g. D-12: 5 fit windows vs the requested 10 components). At fit time
+    the effective component count becomes min(requested, n_samples); the
+    requested value is remembered so a later fit on more data is not stuck
+    at the capped value. Channels with n_samples >= requested are
+    unaffected, and no other model (DPMM included) is touched.
+    """
+
+    def _cap_n_components(self, X):
+        n_samples = len(X)
+        requested = getattr(self, "_requested_n_components", self.n_components)
+        self._requested_n_components = requested
+        capped = min(requested, n_samples)
+        if capped != requested and self.n_components != capped:
+            print(
+                f"[GMM cap] n_components {requested} -> {capped} "
+                f"(n_samples={n_samples})",
+                flush=True,
+            )
+        self.n_components = capped
+
+    def fit(self, X, y=None):
+        self._cap_n_components(X)
+        return super().fit(X, y)
+
+    def fit_predict(self, X, y=None):
+        self._cap_n_components(X)
+        return super().fit_predict(X, y)
+
+
+def get_gmm_classifier(base_params=None, scaler_mode=None, online=False):
+    """Get finite Gaussian Mixture (GMM) likelihood-extractor classifier.
+
+    Specular to :func:`get_dpmm_classifier`: same scaler handling
+    (``RollingRobustScalerWithPrior`` when ``dynamic_scaling`` is true,
+    otherwise ``RobustScaler``), same ``SklearnClassifier`` wrapper, same
+    downstream ``ThresholdDetector``. Only the extractor changes: the DPMM
+    is replaced by a plain ``sklearn.mixture.GaussianMixture``. No wrapper
+    class is needed: ``SklearnClassifier.predict`` now has a
+    ``score_samples`` branch returning ``-score_samples(X)`` (i.e.
+    ``-log p(x)``, same sign as the DPMM ``-loglik``), and
+    ``SklearnClassifier.fit`` filters nominal windows (``y == 0``) for
+    unsupervised models, mirroring the DPMM in likelihood mode. All
+    extractor parameters come from ``base_classifier_params`` in the YAML
+    config; the DPMM-only keys (``n_clusters``, ``num_iterations``,
+    ``alpha_dp``, ...) are ignored.
+
+    Mapping to the DPMM covariance types (same features / scaler /
+    detector / threshold, only the extractor changes):
+
+    DPMM ``full`` -> ``covariance_type="full"``,
+    DPMM ``diagonal`` -> ``covariance_type="diag"``,
+    DPMM ``unit`` -> ``covariance_type="spherical"`` (closest: one shared
+    scalar variance, as in UnitGaussianDPMM),
+    DPMM ``single`` / ``isotropic`` -> ``covariance_type="spherical"``.
+    """
+    base_params = base_params.copy() if base_params else {}
+    dynamic_scaling = base_params.pop("dynamic_scaling", False)
+    scaler_window = base_params.pop("scaler_window", 10)
+    # scaler_mode="none": caller owns scaling (e.g. incremental mean/std
+    # in run_daily_lifelong.py); pipeline scaler is a passthrough.
+    scaler = (
+        "passthrough" if scaler_mode == "none" else
+        RollingRobustScalerWithPrior(window=scaler_window)
+        if dynamic_scaling
+        else RobustScaler(with_centering=False)
+    )
+
+    covariance_type = base_params.pop("covariance_type", "full")
+    if covariance_type == "diagonal":
+        covariance_type = "diag"
+    extractor_params = {
+        "n_components": base_params.pop("n_components", 10),
+        "covariance_type": covariance_type,
+        "reg_covar": base_params.pop("reg_covar", 1e-6),
+        "max_iter": base_params.pop("max_iter", 200),
+        "n_init": base_params.pop("n_init", 1),
+        "random_state": base_params.pop("random_state", None),
+    }
+
+    if online:
+        if covariance_type != "spherical":
+            raise ValueError("online GMM supports covariance_type='spherical' only")
+        extractor = OnlineSphericalGMM(
+            n_components=extractor_params["n_components"],
+            reg_covar=extractor_params["reg_covar"],
+            max_iter=extractor_params["max_iter"],
+            n_init=extractor_params["n_init"],
+            random_state=extractor_params["random_state"])
+    else:
+        extractor = _CappedGaussianMixture(**extractor_params)
+    pipeline = Pipeline([("scaler", scaler), ("gmm", extractor)])
+    supervised = base_params.pop("supervised", False)
+    return SklearnClassifier(pipeline, supervised=supervised), supervised
+
+
+def get_kde_classifier(base_params=None, scaler_mode=None):
+    """Get Kernel Density Estimation (KDE) likelihood-extractor classifier.
+
+    Specular to :func:`get_gmm_classifier`: same scaler handling and the
+    same ``SklearnClassifier`` wrapper; the extractor is a plain
+    ``sklearn.neighbors.KernelDensity`` (non-parametric density, score
+    ``-log p(x)`` via the ``score_samples`` branch of
+    ``SklearnClassifier.predict``). Extractor parameters (``bandwidth``,
+    ``kernel``, ``metric``) come from ``base_classifier_params`` in the
+    YAML config.
+    """
+    base_params = base_params.copy() if base_params else {}
+    dynamic_scaling = base_params.pop("dynamic_scaling", False)
+    scaler_window = base_params.pop("scaler_window", 10)
+    # scaler_mode="none": caller owns scaling (e.g. incremental mean/std
+    # in run_daily_lifelong.py); pipeline scaler is a passthrough.
+    scaler = (
+        "passthrough" if scaler_mode == "none" else
+        RollingRobustScalerWithPrior(window=scaler_window)
+        if dynamic_scaling
+        else RobustScaler(with_centering=False)
+    )
+
+    extractor_params = {
+        "bandwidth": base_params.pop("bandwidth", 0.5),
+        "kernel": base_params.pop("kernel", "gaussian"),
+        "metric": base_params.pop("metric", "euclidean"),
+    }
+
+    pipeline = Pipeline(
+        [
+            ("scaler", scaler),
+            ("kde", KernelDensity(**extractor_params)),
+        ]
+    )
+    supervised = base_params.pop("supervised", False)
     return SklearnClassifier(pipeline, supervised=supervised), supervised
 
 
@@ -268,48 +414,93 @@ def get_ocsvm_classifier(base_params=None):
     ), wp["supervised"]
 
 
-def create_classifier(args, other_args):
-    """Create the classifier factory based on arguments."""
-    model_id = format_str(args.model)
-    # Extract extra parameters from YAML config if available
-    base_params = getattr(args, "base_classifier_params", {})
+def _base_params(args):
+    """Return the ``base_classifier_params`` dict from a parsed config."""
+    return getattr(args, "base_classifier_params", {}) or {}
 
-    if model_id == "dpmm":
-        return get_dpmm_classifier(
-            args.dpmm_type, args.dpmm_mode, other_args, base_params=base_params
-        )
-    elif model_id == "ocsvm":
-        return get_ocsvm_classifier(base_params=base_params)
-    elif model_id == "rockad":
-        return get_rockad_classifier(args.n_kernel)
-    elif model_id == "xgboost":
-        return get_xgboost_classifier(base_params=base_params)
-    elif model_id == "ridgeRegression":
-        return get_ridge_regression_classifier(base_params=base_params)
-    elif model_id == "iforest":
-        return get_iforest_classifier(base_params=base_params)
-    elif model_id == "pca":
-        return get_pca_classifier(base_params=base_params)
-    elif model_id == "knn":
-        return get_knn_classifier(base_params=base_params)
-    elif model_id == "lof":
-        return get_lof_classifier(base_params=base_params)
-    elif model_id == "pyodOcsvm":
-        return get_pyod_ocsvm_classifier(base_params=base_params)
-    elif model_id == "ecod":
-        return get_ecod_classifier(base_params=base_params)
-    elif model_id == "copod":
-        return get_copod_classifier(base_params=base_params)
-    elif model_id == "cblof":
-        return get_cblof_classifier(base_params=base_params)
-    elif model_id == "hbos":
-        return get_hbos_classifier(base_params=base_params)
-    elif model_id == "telemanom":
-        return get_telemanom_sequence_classifier(base_params=base_params)
-    elif model_id == "dcvae":
-        return get_dcvae_classifier(base_params=base_params)
-    else:
+
+# Registry of model factories, keyed by the format_str() id of the model
+# name (see create_classifier). Adding a model = writing its factory and
+# adding ONE line here (plus the name in MODEL_LIST in args.py, which is
+# the single declaration point for --model choices); no dispatch logic
+# needs to change. Each factory takes (args, other_args) and returns
+# (classifier, is_supervised), exactly as create_classifier did before.
+MODEL_REGISTRY = {
+    "dpmm": lambda args, other_args: get_dpmm_classifier(
+        args.dpmm_type, args.dpmm_mode, other_args, base_params=_base_params(args)
+    ),
+    "ocsvm": lambda args, other_args: get_ocsvm_classifier(
+        base_params=_base_params(args)
+    ),
+    "rockad": lambda args, other_args: get_rockad_classifier(args.n_kernel),
+    "xgboost": lambda args, other_args: get_xgboost_classifier(
+        base_params=_base_params(args)
+    ),
+    "ridgeRegression": lambda args, other_args: get_ridge_regression_classifier(
+        base_params=_base_params(args)
+    ),
+    "iforest": lambda args, other_args: get_iforest_classifier(
+        base_params=_base_params(args)
+    ),
+    "pca": lambda args, other_args: get_pca_classifier(
+        base_params=_base_params(args)
+    ),
+    "knn": lambda args, other_args: get_knn_classifier(
+        base_params=_base_params(args)
+    ),
+    "lof": lambda args, other_args: get_lof_classifier(
+        base_params=_base_params(args)
+    ),
+    "pyodOcsvm": lambda args, other_args: get_pyod_ocsvm_classifier(
+        base_params=_base_params(args)
+    ),
+    "ecod": lambda args, other_args: get_ecod_classifier(
+        base_params=_base_params(args)
+    ),
+    "copod": lambda args, other_args: get_copod_classifier(
+        base_params=_base_params(args)
+    ),
+    "cblof": lambda args, other_args: get_cblof_classifier(
+        base_params=_base_params(args)
+    ),
+    "hbos": lambda args, other_args: get_hbos_classifier(
+        base_params=_base_params(args)
+    ),
+    "telemanom": lambda args, other_args: get_telemanom_sequence_classifier(
+        base_params=_base_params(args)
+    ),
+    "dcvae": lambda args, other_args: get_dcvae_classifier(
+        base_params=_base_params(args)
+    ),
+    "gmm": lambda args, other_args: get_gmm_classifier(
+        base_params=_base_params(args)
+    ),
+    "kde": lambda args, other_args: get_kde_classifier(
+        base_params=_base_params(args)
+    ),
+}
+
+# Fail fast at import time if the registry and the --model choices drift
+# apart: MODEL_LIST in args.py is the single declaration point.
+if {format_str(m) for m in MODEL_LIST} != set(MODEL_REGISTRY):
+    raise ImportError(
+        "MODEL_REGISTRY keys do not match MODEL_LIST in args.py: "
+        f"registry={sorted(MODEL_REGISTRY)}, "
+        f"model_list={sorted(format_str(m) for m in MODEL_LIST)}"
+    )
+
+
+def create_classifier(args, other_args):
+    """Create the classifier factory based on arguments.
+
+    Looks the model up in MODEL_REGISTRY instead of a chain of if/elif.
+    """
+    model_id = format_str(args.model)
+    try:
+        factory = MODEL_REGISTRY[model_id]
+    except KeyError:
         raise ValueError(f"Model {args.model} not supported!")
+    return factory(args, other_args)
 
 
 def get_esn_predictor(config: Config):

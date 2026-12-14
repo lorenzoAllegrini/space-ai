@@ -37,7 +37,24 @@ class BufferHandler(CallbackMixin):
         """
         self.temporary_memory = X
         self.temporary_labels = y
-        
+
+        return X, y
+
+    def collect_nominal(
+        self,
+        X: np.ndarray,
+        y: Optional[np.ndarray] = None,
+        results: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> tuple[np.ndarray, Optional[np.ndarray]]:
+        """
+        Add already label-confirmed nominal features directly to the
+        replay buffer (delayed operator-label protocol: gating is by
+        ground-truth labels upstream, not by a replay detector).
+        Passthrough for X, y.
+        """
+        if self.buffer is not None and X is not None and len(X) > 0:
+            self.buffer.add(np.asarray(X), y=y)
         return X, y
 
     def threshold(

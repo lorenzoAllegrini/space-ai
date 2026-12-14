@@ -97,6 +97,7 @@ def run_exp(args, other_args=None):
         run_id=run_id,
         mission_id=args.mission_id,
         save_metadata=getattr(args, 'save_metadata', True),
+        save_scores=getattr(args, 'save_scores', False),
         **date_overrides
     )
     channels = benchmark.channels if args.channels is None else args.channels

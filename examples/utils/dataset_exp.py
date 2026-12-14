@@ -30,6 +30,7 @@ def get_dataset_benchmark(
     exp_dir: str = "experiments",
     mission_id: int = 1,
     save_metadata: bool = True,
+    save_scores: bool = False,
     **kwargs,
 ):
     """Get the benchmark object for the dataset."""
@@ -42,6 +43,7 @@ def get_dataset_benchmark(
             exp_dir=exp_dir,
             mission=mission,
             save_metadata=save_metadata,
+            save_scores=save_scores,
             **kwargs,
         )
     elif dataset_name == "nasa":
@@ -50,6 +52,7 @@ def get_dataset_benchmark(
             run_id=run_id,
             exp_dir=exp_dir,
             save_metadata=save_metadata,
+            save_scores=save_scores,
         )
     elif dataset_name == "ops":
         return OPSSATBenchmark(
@@ -57,6 +60,7 @@ def get_dataset_benchmark(
             run_id=run_id,
             exp_dir=exp_dir,
             save_metadata=save_metadata,
+            save_scores=save_scores,
         )
     else:
         raise ValueError(f"Dataset {dataset_name} not supported.")

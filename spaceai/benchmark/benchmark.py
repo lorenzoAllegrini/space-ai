@@ -28,6 +28,7 @@ class Benchmark:
         exp_dir: str,
         data_root: str = "datasets",
         save_metadata: bool = True,
+        save_scores: bool = False,
     ):
         """Initialize the benchmark.
 
@@ -36,11 +37,16 @@ class Benchmark:
             exp_dir (str): The directory where experiments are stored.
             data_root (str): The root directory of the dataset.
             save_metadata (bool): If False, stops saving degradation plots, intervals JSON and feature CSVs.
+            save_scores (bool): If True, saves the raw per-channel scores
+                (calibration + test) to ``run_dir/scores/{channel_id}.npz``
+                for offline threshold/smoothing sweeps. Independent of
+                ``save_metadata``; default False keeps runs unchanged.
         """
         self.run_id = run_id
         self.exp_dir = exp_dir
         self.data_root: str = data_root
         self.save_metadata: bool = save_metadata
+        self.save_scores: bool = save_scores
         self.results_filename: str = "results.csv"
         self.all_results: List[Dict[str, Any]] = []
         self.processed_channels: set[str] = set()
@@ -338,7 +344,126 @@ class Benchmark:
             self._update_global_state(channel_id, results, true_anomaly_intervals_ts, pred_intervals_ts)
             self._save_feature_scores(channel_id, results)
 
+        # Persist raw scores for offline threshold/smoothing sweeps. Only
+        # for the full-test pass (not the temporal-validation pass, which
+        # writes validation_results.csv). Never let this break the run.
+        if self.save_scores and self.results_filename == "results.csv":
+            try:
+                self._save_channel_scores(
+                    channel_id, classifier, test_dataset, y_pred,
+                    test_anomalies, true_anomaly_intervals_ts, pred_buffer)
+            except Exception as e:
+                logging.warning(
+                    "Could not save scores for %s: %s", channel_id, e)
+
         return results, true_anomaly_intervals_ts, pred_intervals_ts
+
+    def _save_channel_scores(
+        self,
+        channel_id: str,
+        classifier: Any,
+        test_dataset: Any,
+        y_pred: np.ndarray,
+        test_anomalies: List[Any],
+        true_anomaly_intervals_ts: List[Any],
+        pred_buffer: int,
+    ) -> None:
+        """Save raw calibration/test scores for one channel to an .npz file.
+
+        Captures exactly what the ThresholdDetector received (raw, pre-EWMA,
+        post nominal filtering on calibration), the test window indices,
+        the true intervals as computed by the benchmark, and the test
+        timestamps, so threshold/smoothing can be swept offline without
+        refitting (see examples/sweep_threshold_offline.py).
+        """
+        detector = None
+        for step in getattr(classifier, "steps", []) or []:
+            if getattr(step, "name", None) == "detector":
+                detector = getattr(step, "processor", None)
+                break
+
+        calibration_scores = getattr(detector, "last_calibration_scores_", None)
+        test_scores = getattr(detector, "last_test_scores_", None)
+        window_indices = getattr(classifier, "last_test_indices_", None)
+        if calibration_scores is None or test_scores is None or window_indices is None:
+            logging.warning(
+                "save_scores: no raw scores recorded for %s "
+                "(detector=%s); skipping score saving for this channel.",
+                channel_id, type(detector).__name__ if detector is not None else None)
+            return
+
+        # Timestamps are stored delta-encoded: the full int64-ns array
+        # compresses poorly (~36 MB/channel on ESA) while deltas on a
+        # regular resampling grid are near-constant (<1 MB).
+        timestamps = getattr(test_dataset, "timestamps", None)
+        if timestamps is not None and len(timestamps) > 0:
+            timestamps_ns = pd.DatetimeIndex(
+                pd.to_datetime(timestamps)).asi8.astype(np.int64)
+            timestamps_start_ns = np.int64(timestamps_ns[0])
+            deltas_ns = np.diff(timestamps_ns)
+            if np.all(timestamps_ns % 1_000_000_000 == 0):
+                timestamps_delta = (deltas_ns // 1_000_000_000).astype(np.int32)
+                timestamps_delta_unit = "s"
+            else:
+                timestamps_delta = deltas_ns.astype(np.int64)
+                timestamps_delta_unit = "ns"
+        else:
+            timestamps_start_ns = np.int64(0)
+            timestamps_delta = np.empty(0, dtype=np.int32)
+            timestamps_delta_unit = "s"
+
+        def _intervals_ts_ns(intervals):
+            if not intervals:
+                return np.empty((0, 2), dtype=np.int64)
+            return np.array(
+                [[pd.Timestamp(s).value, pd.Timestamp(e).value]
+                 for s, e in intervals], dtype=np.int64)
+
+        scores_dir = os.path.join(self.run_dir, "scores")
+        os.makedirs(scores_dir, exist_ok=True)
+        np.savez_compressed(
+            os.path.join(scores_dir, f"{channel_id}.npz"),
+            calibration_scores=np.asarray(calibration_scores, dtype=np.float64),
+            test_scores=np.asarray(test_scores, dtype=np.float64),
+            test_window_indices=np.asarray(window_indices, dtype=np.int32),
+            true_intervals_point=np.asarray(
+                test_anomalies, dtype=np.int64).reshape(-1, 2),
+            true_intervals_ts_ns=_intervals_ts_ns(true_anomaly_intervals_ts),
+            timestamps_start_ns=timestamps_start_ns,
+            timestamps_delta=timestamps_delta,
+            timestamps_delta_unit=np.array(timestamps_delta_unit),
+            test_length=np.int64(len(y_pred)),
+            threshold_online=np.float64(
+                detector.threshold if detector.threshold is not None else np.nan),
+            last_ewma_online=np.float64(
+                detector._last_ewma if detector._last_ewma is not None else np.nan),
+            quantile_online=np.float64(detector.quantile),
+            smoothing_alpha_online=np.float64(detector.smoothing_alpha),
+            threshold_alpha_online=np.float64(detector.threshold_alpha),
+            pred_buffer=np.int64(pred_buffer),
+        )
+
+        meta_path = os.path.join(scores_dir, "scores_meta.json")
+        if not os.path.exists(meta_path):
+            min_start_time, min_period = self.get_global_temporal_params(
+                [channel_id])
+            meta = {
+                "format_version": 1,
+                "run_id": self.run_id,
+                "detector": type(detector).__name__,
+                "quantile_online": float(detector.quantile),
+                "smoothing_alpha_online": float(detector.smoothing_alpha),
+                "threshold_alpha_online": float(detector.threshold_alpha),
+                "pred_buffer": int(pred_buffer),
+                "min_start_time": (
+                    pd.Timestamp(min_start_time).isoformat()
+                    if min_start_time is not None else None),
+                "min_period_s": (
+                    float(min_period) if min_period is not None else None),
+                "score_convention": "higher = more anomalous",
+            }
+            with open(meta_path, "w") as f:
+                json.dump(meta, f, indent=2)
 
     def test_channel(
         self,
@@ -384,13 +509,36 @@ class Benchmark:
         channel_id: str,
         classifier: Optional[AnomalyClassifier] = None,
         experience_size: Union[int, str, pd.Timedelta] = 500,
+        label_delay: int = 0,
+        update: bool = True,
+        pred_buffer: int = 1,
+        overlapping_train: bool = False,
     ) -> Dict[str, Any]:
         """Simulate continual real-time streaming telemetry and compute
         the same metrics as ``test_channel`` for comparability.
 
         The AnomalyClassifier needs to be fitted on the training set before
         executing this method.
+
+        Args:
+            label_delay: Number of experiences to wait before fitting on
+                an experience, modelling delayed operator labels. With
+                ``label_delay=1`` experience ``t`` is predicted with a
+                model fitted up to experience ``t-2``; experience ``t-1``
+                (labels now arrived) is fitted after predicting ``t``,
+                before predicting ``t+1``. The last ``label_delay``
+                experiences are never fitted. Default 0 reproduces the
+                historical predict-then-fit-same-experience behaviour.
+            update: If False, never fit during streaming (frozen model,
+                same experience segmentation and evaluation). Used as
+                frozen control / batch-equivalence check.
+            pred_buffer: Interval-merging buffer passed to the shared
+                final evaluation. Default 1 preserves historical
+                behaviour; batch ``test_channel`` defaults to 2.
+            overlapping_train: Forwarded to ``load_channel``. Default
+                False preserves historical behaviour.
         """
+        import time as _time
 
         if classifier is None:
             if channel_id not in self.trained_classifiers:
@@ -398,8 +546,9 @@ class Benchmark:
                     "Classifier for channel %s not found in state.", channel_id)
                 return {"channel_id": channel_id}
             classifier = self.trained_classifiers[channel_id]
-            
-        test_dataset = self.load_channel(channel_id, train=False, overlapping_train=False)
+
+        test_dataset = self.load_channel(
+            channel_id, train=False, overlapping_train=overlapping_train)
         
         experience_splitter = TimeSeriesSplitter(window_size=experience_size, step_size=experience_size, include_remainder=True, ignore_gaps=True)
         splitted = experience_splitter.segment_dataset(test_dataset, return_subsets=True)
@@ -414,6 +563,8 @@ class Benchmark:
 
         prev_end_idx = None
         prev_end_time = None
+        # FIFO of past experiences waiting for their operator labels.
+        pending = []  # list of (experience_index, data, point_labels)
 
         for i, (data, point_labels, (start_idx, end_idx)) in enumerate(zip(splitted.segments, splitted.labels, splitted.segment_indices)):
             
@@ -431,25 +582,69 @@ class Benchmark:
             prev_end_idx = end_idx
             prev_end_time = end_time
 
+            fit_time_s = 0.0
+            fitted_experience = None
+            label_bytes = 0
             if hasattr(classifier, "step"):
                 experience_predictions, metrics = classifier.step(
                     data, point_labels)
             else:
+                # Inference only on the new experience.
                 experience_predictions, experience_true, test_metrics = classifier.predict(
                     data)
-                train_metrics = classifier.fit(data)
-                metrics = {**test_metrics, **train_metrics}
+                metrics = dict(test_metrics or {})
+                pending.append((i, data, point_labels))
+                if update:
+                    # Fit only on experiences whose labels have arrived:
+                    # with label_delay=d, after predicting experience i
+                    # the newest fittable experience is i-d.
+                    while pending and pending[0][0] <= i - label_delay:
+                        fit_idx, fit_data, _fit_labels = pending.pop(0)
+                        _t0 = _time.time()
+                        train_metrics = classifier.fit(fit_data)
+                        fit_time_s += _time.time() - _t0
+                        fitted_experience = fit_idx
+                        # Operator labels are anomaly intervals: two
+                        # int64 timestamps per interval.
+                        try:
+                            _intervals = classifier.prepare_labels(fit_data)
+                            label_bytes += 16 * len(_intervals or [])
+                        except Exception:
+                            pass
+                        if train_metrics:
+                            metrics.update(train_metrics)
 
-            
+
 
             all_predictions.extend(experience_predictions)
             all_point_labels.extend(point_labels)
 
             true_forward_intervals = classifier.prepare_labels(data)
             exp_metrics = self._evaluate_predictions(
-                classifier, data, true_forward_intervals, experience_predictions)
+                classifier, data, true_forward_intervals, experience_predictions,
+                pred_buffer=pred_buffer)
             exp_metrics.update(
                 {k: v for k, v in metrics.items() if k not in exp_metrics})
+            # Continual-protocol bookkeeping (not part of final metrics).
+            exp_metrics["experience_index"] = i
+            exp_metrics["start_time"] = str(start_time)
+            exp_metrics["end_time"] = str(end_time)
+            exp_metrics["n_points"] = int(len(experience_predictions))
+            exp_metrics["fit_time_s"] = float(fit_time_s)
+            exp_metrics["fitted_experience"] = fitted_experience
+            exp_metrics["label_bytes"] = int(label_bytes)
+            # Detector threshold / replay buffer size, if reachable.
+            for _step in getattr(classifier, "steps", []) or []:
+                _proc = getattr(_step, "processor", None)
+                _thr = getattr(_proc, "threshold", None)
+                if isinstance(_thr, (int, float)):
+                    exp_metrics["detector_threshold"] = float(_thr)
+                _buf = getattr(_proc, "buffer", None)
+                if _buf is not None:
+                    try:
+                        exp_metrics["replay_buffer_size"] = int(len(_buf))
+                    except Exception:
+                        pass
             experience_log[f"experience_{i}"] = exp_metrics
 
             os.makedirs(self.run_dir, exist_ok=True)
@@ -470,6 +665,7 @@ class Benchmark:
 
         results, _, _ = self._finalize_channel_results(
             channel_id, classifier, test_dataset, y_pred_all, y_true=y_true_all,
+            pred_buffer=pred_buffer,
         )
 
         with open(os.path.join(self.run_dir, f"{channel_id}_stream_history.json"), "w") as f:

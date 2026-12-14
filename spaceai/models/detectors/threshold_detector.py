@@ -38,6 +38,10 @@ class ThresholdDetector(AnomalyDetector):
         self.filter_supervised = True
         self.mode = "upper" 
         self._last_ewma: Optional[float] = None
+        # Raw (pre-EWMA) scores last seen by fit()/detect(), recorded so the
+        # benchmark can persist them for offline threshold/smoothing sweeps.
+        self.last_calibration_scores_: Optional[np.ndarray] = None
+        self.last_test_scores_: Optional[np.ndarray] = None
 
 
 
@@ -54,8 +58,8 @@ class ThresholdDetector(AnomalyDetector):
                 scores = scores[:, 0]
                 
         scores = np.asarray(scores).flatten()
-            
-        
+        self.last_calibration_scores_ = np.array(scores, dtype=float, copy=True)
+
         with self._callback_context("detector_fit", results):
             # Apply EWMA smoothing if enabled
             if self.smoothing_alpha < 1.0:
@@ -105,7 +109,8 @@ class ThresholdDetector(AnomalyDetector):
                     scores = scores[:, 0]
                     
             scores = np.asarray(scores).flatten()
-            
+            self.last_test_scores_ = np.array(scores, dtype=float, copy=True)
+
             # Apply EWMA smoothing if enabled
             if self.smoothing_alpha < 1.0:
                 if self._last_ewma is not None:

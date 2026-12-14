@@ -52,6 +52,9 @@ class AnomalyDetectionPipeline:
                 phase_map: Optional[Dict[str, List[str]]] = None
                 ):
         self.steps = steps
+        # Window indices of the last predict() call, recorded so the
+        # benchmark can persist them alongside the raw scores.
+        self.last_test_indices_: Optional[np.ndarray] = None
         #self.eval_perc = eval_perc
         
         # Default phase map if none provided
@@ -153,7 +156,12 @@ class AnomalyDetectionPipeline:
                     )
             
         metrics["metadata"] = state.metadata
-        
+
+        self.last_test_indices_ = (
+            None if state.indices is None
+            else np.array(state.indices, copy=True)
+        )
+
         if state.indices is not None:
             state.data, state.labels = self._map_state_to_points(state, channel_data)
 

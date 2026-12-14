@@ -70,6 +70,14 @@ class SklearnClassifier(BaseClassifier):
             if self.supervised and y is not None:
                 self.model.fit(X_arr, y)
             else:
+                if y is not None:
+                    # Defensive nominal-only filter, mirroring the DPMM in
+                    # likelihood mode: density models (GMM, KDE, ...) must
+                    # not train on labelled anomalies. In the pipeline the
+                    # data_filter step already removed them before this
+                    # fit, so this is a no-op there and only matters when
+                    # the classifier is used standalone.
+                    X_arr = X_arr[np.asarray(y).flatten() == 0]
                 self.model.fit(X_arr)
         self.is_fitted_ = True
         return self
@@ -93,6 +101,18 @@ class SklearnClassifier(BaseClassifier):
                     res = probs
             elif hasattr(self.model, "decision_function"):
                 res = self.model.decision_function(X_arr)
+            elif hasattr(self.model, "score_samples"):
+                # Density models (GaussianMixture, KernelDensity, ...):
+                # they have no decision_function, and their predict_proba
+                # (GMM: posterior of component 1) would be meaningless as
+                # an anomaly score, so score_samples is checked BEFORE the
+                # generic predict_proba fallback below. score_samples is
+                # log p(x), so the anomaly score is -log p(x), same sign
+                # as the DPMM -loglik: higher = more anomalous, as
+                # ThresholdDetector (mode "upper") expects. This branch is
+                # only reached by models without decision_function, so
+                # existing models are unaffected.
+                res = -np.asarray(self.model.score_samples(X_arr))
             elif hasattr(self.model, "predict_proba"):
                 probs = self.model.predict_proba(X_arr)
                 if probs.ndim > 1 and probs.shape[1] == 2:
